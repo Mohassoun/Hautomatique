@@ -262,6 +262,17 @@
   <label class="section" for="userText">Contenu du profil :</label>
   <textarea id="userText" placeholder="Ex :&#10;Jean Dupont&#10;jean.dupont@mail.com&#10;+33 6 12 34 56 78&#10;12 rue des Lilas, 75011 Paris&#10;Développeur web, 5 ans d'expérience..."></textarea>
 
+  <!-- 2bis. CV joint (pour les champs <input type="file">) -->
+  <label class="section" for="cvFileBtn">CV joint (fichier) :</label>
+  <div class="profile-card">
+    <div class="profile-row" style="align-items:center;">
+      <button id="cvFileBtn" type="button" title="Joindre un CV (PDF/DOCX) au profil actif" style="flex:1;">📎 Joindre un CV</button>
+      <button id="cvFileClearBtn" type="button" title="Retirer le CV joint" style="flex:0 0 auto; padding:7px 10px;">✕</button>
+    </div>
+    <div id="cvFileName" style="margin-top:6px; font-size:11.5px; color:var(--muted); min-height:14px;">Aucun CV joint</div>
+  </div>
+  <input id="cvFileInput" type="file" accept=".pdf,.doc,.docx,.txt" style="display:none;" />
+
   <!-- 3. Bouton principal -->
   <button id="fillBtn"><span class="spinner" aria-hidden="true"></span><span id="fillLabel">✨ Remplir le formulaire</span></button>
 

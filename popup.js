@@ -27,6 +27,10 @@ const profileSelect = document.getElementById("profileSelect");
 const saveProfileBtn = document.getElementById("saveProfileBtn");
 const newProfileBtn = document.getElementById("newProfileBtn");
 const deleteProfileBtn = document.getElementById("deleteProfileBtn");
+const cvFileBtn = document.getElementById("cvFileBtn");
+const cvFileClearBtn = document.getElementById("cvFileClearBtn");
+const cvFileInput = document.getElementById("cvFileInput");
+const cvFileName = document.getElementById("cvFileName");
 const privacyToggle = document.getElementById("privacyToggle");
 const privacyNote = document.getElementById("privacyNote");
 const reportBox = document.getElementById("reportBox");
@@ -186,6 +190,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   renderProfileSelect(profils, activeId);
   const active = profils.find((p) => p.id === activeId) || profils[0];
   userTextEl.value = active.text || "";
+  renderCvFileName(active);
 });
 
 // --- Rendu du <select> de profils ---
@@ -199,6 +204,50 @@ function renderProfileSelect(profils, activeId) {
     profileSelect.appendChild(opt);
   }
 }
+
+function renderCvFileName(profile) {
+  if (!cvFileName) return;
+  if (profile?.cvFile?.name) {
+    cvFileName.textContent = `📎 ${profile.cvFile.name} (${Math.round((profile.cvFile.size || 0) / 1024)} Ko)`;
+  } else {
+    cvFileName.textContent = "Aucun CV joint";
+  }
+}
+
+// --- Joindre un CV au profil actif (stocké en base64) ---
+if (cvFileBtn) cvFileBtn.addEventListener("click", () => cvFileInput?.click());
+if (cvFileInput) cvFileInput.addEventListener("change", async () => {
+  const file = cvFileInput.files?.[0];
+  if (!file) return;
+  // Limite raisonnable pour chrome.storage.local (≈ 5 Mo)
+  if (file.size > 4 * 1024 * 1024) {
+    showError("UNKNOWN", "Fichier trop volumineux (> 4 Mo). Compressez le CV.");
+    cvFileInput.value = "";
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const { profils, activeProfileId } = await getStore();
+    const idx = profils.findIndex((p) => p.id === activeProfileId);
+    if (idx === -1) return;
+    profils[idx].cvFile = { name: file.name, type: file.type, size: file.size, dataUrl: reader.result };
+    await chrome.storage.local.set({ profils });
+    renderCvFileName(profils[idx]);
+    setStatus(`CV « ${file.name} » joint au profil ✔`, "success");
+    cvFileInput.value = "";
+  };
+  reader.onerror = () => showError("UNKNOWN", "Lecture du fichier impossible.");
+  reader.readAsDataURL(file);
+});
+if (cvFileClearBtn) cvFileClearBtn.addEventListener("click", async () => {
+  const { profils, activeProfileId } = await getStore();
+  const idx = profils.findIndex((p) => p.id === activeProfileId);
+  if (idx === -1) return;
+  delete profils[idx].cvFile;
+  await chrome.storage.local.set({ profils });
+  renderCvFileName(profils[idx]);
+  setStatus("CV retiré du profil.", "");
+});
 
 async function getStore() {
   // Petit fichier storage centralisé (repli direct si absent)
@@ -229,6 +278,7 @@ profileSelect.addEventListener("change", async () => {
   await chrome.storage.local.set({ activeProfileId: id });
   const active = profils.find((p) => p.id === id);
   userTextEl.value = active?.text || "";
+  renderCvFileName(active);
   hideError();
   setStatus(`Profil « ${active?.name || ""} » chargé.`, "");
 });
@@ -341,6 +391,9 @@ fillBtn.addEventListener("click", async () => {
       throw Object.assign(new Error("Page système protégée."), { code: "NO_FIELDS" });
     }
 
+    // CV joint au profil actif (pour les <input type="file">)
+    const activeProfile = profils.find((p) => p.id === activeProfileId);
+    const cvFile = activeProfile?.cvFile || null;
     let response;
     try {
       response = await chrome.tabs.sendMessage(tab.id, {
@@ -348,6 +401,7 @@ fillBtn.addEventListener("click", async () => {
         text,
         apiKey,
         provider,
+        cvFile,
       });
     } catch {
       // Content script absent (page chargée avant install) → injection puis réessai
@@ -358,6 +412,7 @@ fillBtn.addEventListener("click", async () => {
         text,
         apiKey,
         provider,
+        cvFile,
       });
     }
 

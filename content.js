@@ -19,7 +19,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
   if (msg?.action !== "HAUTOMATIQUE_FILL") return false;
-  handleFill(msg.text, msg.apiKey, msg.provider)
+  handleFill(msg.text, msg.apiKey, msg.provider, msg.cvFile)
     .then(({ filledCount, redactions, report }) => sendResponse({ ok: true, filledCount, redactions, report }))
     .catch((err) => {
       console.error("[Hautomatique]", err);
@@ -31,7 +31,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 // ============================================================================
 // ORCHESTRATION
 // ============================================================================
-async function handleFill(userText, apiKey, provider) {
+async function handleFill(userText, apiKey, provider, cvFile) {
   if (!userText || !userText.trim()) {
     throw codedError("EMPTY_TEXT", "Aucun texte à analyser : collez votre CV ou vos coordonnées.");
   }
@@ -50,6 +50,11 @@ async function handleFill(userText, apiKey, provider) {
     throw codedError("NO_MATCH", `${aiLabel} n'a extrait aucune donnée exploitable de ce texte (les matchs incertains ont été écartés, voir rapport).`);
   }
   const { filled, uncertain, ignored } = await fillFields(mapping, details || []); // async → frappe humaine
+  // Fichiers (CV) : remplissage des <input type="file"> si un CV est fourni
+  if (cvFile?.dataUrl) {
+    const n = await fillFileInputs(cvFile);
+    if (n > 0) filled.push(`cv (fichier) ×${n}`);
+  }
   if (filled.length === 0 && uncertain.length === 0) {
     throw codedError("NO_MATCH", "Aucune correspondance : le texte ne semble lié à aucun champ du formulaire.");
   }
@@ -230,6 +235,9 @@ async function fillFields(mapping, details = []) {
 
       if (tag === "select") {
         ok = selectBestOption(el, value);
+        // Délai : la sélection peut déclencher l'affichage d'un autre champ (cascading)
+        // ou d'un autre frame ; on laisse le DOM se mettre à jour avant de continuer.
+        if (ok) await sleep(500);
       } else if (type === "radio") {
         ok = checkBestRadio(el, value);
       } else if (type === "checkbox") {
@@ -347,8 +355,37 @@ function scoreCandidate(wanted, candidate) {
 }
 
 // --- <select> : choisit la meilleure option (texte OU valeur), seuil 55/100 ---
+// Gère aussi les <select multiple> : sélectionne toutes les valeurs correspondantes.
 function selectBestOption(selectEl, wanted) {
-  const target = Array.isArray(wanted) ? wanted[0] : wanted;
+  const targets = Array.isArray(wanted) ? wanted : [wanted];
+
+  if (selectEl.multiple) {
+    // Réinitialise la sélection pour éviter de garder des valeurs parasites
+    for (const opt of selectEl.options) opt.selected = false;
+    let any = false;
+    for (const t of targets) {
+      let bestOpt = null, bestScore = 0;
+      for (const opt of selectEl.options) {
+        if (opt.selected) continue; // évite de réutiliser une option déjà prise
+        const s = Math.max(scoreCandidate(t, opt.text), scoreCandidate(t, opt.value));
+        if (s > bestScore) { bestScore = s; bestOpt = opt; }
+      }
+      if (bestOpt && bestScore >= 55) {
+        bestOpt.selected = true;
+        any = true;
+      }
+    }
+    if (any) {
+      selectEl.dispatchEvent(new Event("input", { bubbles: true }));
+      selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+      flashField(selectEl);
+      return true;
+    }
+    return false;
+  }
+
+  // Select simple : on ne garde que la meilleure correspondance
+  const target = targets[0];
   let bestOpt = null, bestScore = 0;
   for (const opt of selectEl.options) {
     const s = Math.max(scoreCandidate(target, opt.text), scoreCandidate(target, opt.value));
@@ -483,6 +520,44 @@ async function typeLikeHuman(el, text) {
 
   el.dispatchEvent(new Event("change", { bubbles: true }));
   el.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+}
+
+// --- Remplissage d'un <input type="file"> via DataTransfer (contournement de la
+//     restriction navigateur qui interdit d'assigner .value sur un file input) ---
+async function fillFileInputs(cvFile) {
+  if (!cvFile?.dataUrl) return 0;
+  // Décodage base64 → File (sans fetch, pour éviter les restrictions CSP)
+  let file;
+  try {
+    const comma = cvFile.dataUrl.indexOf(",");
+    const base64 = comma >= 0 ? cvFile.dataUrl.slice(comma + 1) : cvFile.dataUrl;
+    const mime = cvFile.type || "application/octet-stream";
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type: mime });
+    file = new File([blob], cvFile.name || "cv.pdf", { type: mime });
+  } catch (e) {
+    console.warn("[Hautomatique] décodage CV impossible :", e);
+    return 0;
+  }
+  const inputs = [...document.querySelectorAll('input[type="file"]')];
+  let n = 0;
+  for (const input of inputs) {
+    if (input.disabled) continue;
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      input.files = dt.files;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      flashField(input);
+      n++;
+    } catch (e) {
+      console.warn("[Hautomatique] file input ignoré :", e);
+    }
+  }
+  return n;
 }
 
 // --- Surbrillance verte éphémère pour montrer ce qui a été rempli ---
