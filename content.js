@@ -12,10 +12,29 @@ function codedError(code, message) {
   return e;
 }
 
-// --- Écouteurs : FILL (popup / headless) + PING de présence (raccourci / clic droit) ---
+// --- Écouteurs : FILL (popup / headless) + PING + PROBE (relevé de ciblage des frames) ---
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.action === "HAUTOMATIQUE_PING") {
     sendResponse({ ok: true, pong: true });
+    return false;
+  }
+  // --- Relevé de ciblage : le background choisit quelle frame remplir ---
+  // (portails ATS : le formulaire vit dans une iframe #icims_content_iframe,
+  //  pas dans le frame principal). Le rapport part par runtime.sendMessage car
+  //  la réponse classique de tabs.sendMessage ne vient que de la 1re frame.
+  //  Aucune donnée sensible : href + compteurs uniquement.
+  if (msg?.action === "HAUTOMATIQUE_PROBE") {
+    let visibleFieldCount = 0;
+    try { visibleFieldCount = scanFormFields().length; } catch { /* DOM injoignable */ }
+    chrome.runtime.sendMessage({
+      action: "HAUTOMATIQUE_FRAME_REPORT",
+      nonce: msg.nonce,
+      href: location.href,
+      isTop: window.top === window,
+      hasProfileForm: !!document.querySelector("form#profileForm"),
+      visibleFieldCount,
+      fileInputCount: document.querySelectorAll('input[type="file"]').length,
+    }).catch(() => { /* SW injoignable : frame simplement non ciblée */ });
     return false;
   }
   if (msg?.action !== "HAUTOMATIQUE_FILL") return false;
@@ -32,12 +51,31 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 // ORCHESTRATION
 // ============================================================================
 async function handleFill(userText, apiKey, provider, cvFile) {
+  // --- Diagnostic frame (aucune donnée sensible : ni texte profil, ni valeurs) ---
+  const frameKind = window.top === window ? "principal" : "iframe";
+  const hasProfileForm = !!document.querySelector("form#profileForm");
+  console.info(`[Hautomatique] handleFill — frame ${frameKind} | ${location.href} | form#profileForm=${hasProfileForm}`);
+
   if (!userText || !userText.trim()) {
     throw codedError("EMPTY_TEXT", "Aucun texte à analyser : collez votre CV ou vos coordonnées.");
   }
   const aiLabel = provider === "openai" ? "OpenAI" : "Gemini";
   const fields = scanFormFields();
+  console.info(`[Hautomatique] scan — ${fields.length} champ(s) visible(s) (frame ${frameKind})`);
+
   if (fields.length === 0) {
+    // Frame sans champ visible : AUCUN appel IA (inutile). Seul un CV joint
+    // peut être déposé dans un éventuel <input type="file"> de cette frame.
+    if (cvFile?.dataUrl) {
+      const n = await fillFileInputs(cvFile);
+      if (n > 0) {
+        return {
+          filledCount: n,
+          redactions: [],
+          report: { filled: [`cv (fichier) ×${n}`], uncertain: [], ignored: [], manual: [] },
+        };
+      }
+    }
     throw codedError("NO_FIELDS", "Aucun champ de formulaire détecté sur cette page (ou seuls des champs sensibles exclus : mots de passe, paiement).");
   }
   const { mapping, details, redactions } = await callGemini(fields, userText, apiKey, provider);
@@ -49,21 +87,30 @@ async function handleFill(userText, apiKey, provider, cvFile) {
   if (keys.length === 0) {
     throw codedError("NO_MATCH", `${aiLabel} n'a extrait aucune donnée exploitable de ce texte (les matchs incertains ont été écartés, voir rapport).`);
   }
-  const { filled, uncertain, ignored } = await fillFields(mapping, details || []); // async → frappe humaine
+  const { filled, uncertain, ignored, kept } = await fillFields(mapping, details || []); // async → frappe humaine
   // Fichiers (CV) : remplissage des <input type="file"> si un CV est fourni
   if (cvFile?.dataUrl) {
     const n = await fillFileInputs(cvFile);
     if (n > 0) filled.push(`cv (fichier) ×${n}`);
   }
-  if (filled.length === 0 && uncertain.length === 0) {
-    throw codedError("NO_MATCH", "Aucune correspondance : le texte ne semble lié à aucun champ du formulaire.");
-  }
+  console.info(
+    `[Hautomatique] remplissage — ${filled.length} rempli(s), ${uncertain.length} à vérifier, ` +
+    `${kept.length} conservé(s) (déjà remplis), ${ignored.length} ignoré(s)`
+  );
   const report = {
     filled,
     uncertain, // medium → remplis mais à vérifier par l'utilisateur
+    kept, // déjà remplis (manuel / passage précédent) → volontairement non écrasés
     ignored: [...new Set([...ignored, ...lowIds])], // low → jamais auto-remplis
     manual, // aucun match → restent vides
   };
+  if (filled.length === 0 && uncertain.length === 0) {
+    // Relance sans nouveau champ : tout était déjà rempli → succès, zéro écrasement.
+    if (kept.length === 0) {
+      throw codedError("NO_MATCH", "Aucune correspondance : le texte ne semble lié à aucun champ du formulaire.");
+    }
+    return { filledCount: 0, redactions, report };
+  }
   return { filledCount: filled.length + uncertain.length, redactions, report };
 }
 
@@ -82,6 +129,8 @@ function scanFormFields() {
     // --- documents/workflow.md §6 + agent.md §3 : champs sensibles exclus par défaut ---
     // Mots de passe, secrets, paiement/CB, IBAN, sécu → jamais scannés ni envoyés à l'IA.
     if (isSensitiveField(el, type)) return;
+    // Captcha (#h-captcha, reCAPTCHA, Turnstile) → jamais rempli automatiquement
+    if (isCaptchaField(el)) return;
 
     let identifier = el.id || el.name || el.placeholder || slugify(getLabelText(el)) || `field_${index}`;
     identifier = slugify(identifier) || `field_${index}`;
@@ -134,6 +183,16 @@ function isSensitiveField(el, type) {
   const hay = `${el.id || ""} ${el.name || ""} ${el.placeholder || ""} ${el.getAttribute("aria-label") || ""}`.toLowerCase();
   if (/(motdepasse|mot-de-passe|password|passwd|pwd|secret|token|api-?key|cvv|cvc|cardnumber|carte-?bancaire|num-?carte|iban|s[eé]cu|nir|cryptogramme)/.test(hay)) return true;
   return false;
+}
+
+// --- Captcha : #h-captcha, .h-captcha, g-recaptcha, cf-turnstile ---
+// Jamais scanné, jamais envoyé à l'IA, jamais rempli automatiquement.
+function isCaptchaField(el) {
+  const hay = `${el.id || ""} ${el.name || ""} ${el.getAttribute("class") || ""}`.toLowerCase();
+  if (/captcha|recaptcha|turnstile/.test(hay)) return true;
+  return !!el.closest(
+    '[id*="captcha" i], [class*="captcha" i], [id*="recaptcha" i], [class*="recaptcha" i], .cf-turnstile'
+  );
 }
 
 // --- Normalisation date (workflow Étape 5 : conversion vers le format attendu) ---
@@ -221,16 +280,32 @@ async function fillFields(mapping, details = []) {
   // et différer leur lecture synchrone (submit) le temps que la frappe se termine.
   document.documentElement.dataset.hautomatiqueBusy = "true";
   const confById = new Map(details.map((d) => [d.field_id, d.confidence || "medium"]));
-  const filled = [], uncertain = [], ignored = [];
+  const filled = [], uncertain = [], ignored = [], kept = [];
+  let rescanned = false; // React/Vue a pu re-rendre le DOM entre le scan et le remplissage
+  const findField = (identifier) =>
+    document.querySelector(`[data-hautomatique-id="${CSS.escape(identifier)}"]`);
   try {
   for (const [identifier, value] of Object.entries(mapping)) {
-    const el = document.querySelector(`[data-hautomatique-id="${CSS.escape(identifier)}"]`);
+    let el = findField(identifier);
+    if (!el && !rescanned) {
+      // Les nœuds tagués ont été remplacés (re-rendu) : on re-scance une fois
+      // pour re-taguer le DOM, puis on retente le ciblage par data-hautomatique-id.
+      rescanned = true;
+      console.info("[Hautomatique] DOM re-rendu détecté → nouveau scan avant ciblage");
+      scanFormFields();
+      el = findField(identifier);
+    }
     if (!el || value === null || value === undefined || value === "") { ignored.push(identifier); continue; }
+    // Ciblage : on refuse un champ devenu invisible / désactivé / lecture seule
+    if (el.disabled || el.readOnly || !isVisible(el)) { ignored.push(identifier); continue; }
     // Sécurité : low déjà filtré côté background, mais on refuse ici aussi par principe
     if (confById.get(identifier) === "low") { ignored.push(identifier); continue; }
+    // --- Relance (ex : champs dynamiques iCIMS après choix d'un pays) : ne ---
+    // --- jamais écraser une valeur déjà présente (manuelle ou 1er passage). ---
+    const type = (el.type || "").toLowerCase();
+    if (isAlreadyFilled(el, type)) { kept.push(identifier); continue; }
     try {
       const tag = el.tagName.toLowerCase();
-      const type = (el.type || "").toLowerCase();
       let ok = false;
 
       if (tag === "select") {
@@ -264,7 +339,41 @@ async function fillFields(mapping, details = []) {
   } finally {
     delete document.documentElement.dataset.hautomatiqueBusy;
   }
-  return { filled, uncertain, ignored };
+  return { filled, uncertain, ignored, kept };
+}
+
+// --- Un champ a-t-il DÉJÀ une valeur ? (saisie manuelle ou remplissage précédent) ---
+// Objectif : une relance (2e clic après apparition de champs dynamiques sur
+// iCIMS, Workday…) ne doit PAS écraser l'existant ni rejouer les événements
+// change (qui peuvent recharger les champs dépendants). Seuls les champs
+// encore vides — les nouveaux — sont remplis.
+function isAlreadyFilled(el, type) {
+  if (type === "radio") {
+    // Groupe : dès qu'un choix est coché (manuel ou 1er passage), on conserve.
+    const group = el.name
+      ? document.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)
+      : [el];
+    return [...group].some((r) => r.checked);
+  }
+  if (type === "checkbox") {
+    // Ajout seul : applyCheckbox ne décoche jamais → rejouer est sûr, et les
+    // nouvelles cases du groupe (options dynamiques) doivent pouvoir être cochées.
+    return false;
+  }
+  if (el.tagName === "SELECT") {
+    const selected = [...(el.selectedOptions || [])];
+    if (el.multiple) return selected.length > 0; // multi : toute sélection conservée
+    if (!String(el.value ?? "").trim()) return false; // rien de choisi
+    return !looksLikePlaceholderOption(selected[0]?.text || "");
+  }
+  // input texte / email / tel / date / number… + textarea
+  return String(el.value ?? "").trim() !== "";
+}
+
+// Libellé d'option « invite » : « Sélectionnez… », « Veuillez choisir… », vide…
+function looksLikePlaceholderOption(text) {
+  const t = norm(text);
+  return !t || /^(?:please |veuillez )?(?:select|choose|choisir|choisissez|selectionner|selectionnez|aucun|none)\b/.test(t);
 }
 
 // Normalisation agressive : "France (FR - 01)" → "france fr 01"
@@ -416,6 +525,7 @@ function checkBestRadio(el, wanted) {
     if (s > bestScore) { bestScore = s; best = r; }
   }
   if (best && bestScore >= 55) {
+    if (best.checked) return true; // déjà choisi (1er passage / manuel) → pas de re-event
     best.checked = true;
     best.dispatchEvent(new Event("input", { bubbles: true }));
     best.dispatchEvent(new Event("change", { bubbles: true }));
@@ -445,6 +555,9 @@ function applyCheckbox(el, identifier, value) {
       const boolTrue = values.length === 1 && ["true", "on", "yes", "oui", "1"]
         .includes(norm(values[0])) && box.dataset.hautomatiqueId === identifier;
       if (s >= 55 || boolTrue) {
+        // Déjà cochée (1er passage / choix manuel) → on ne rejoue pas les
+        // événements change, qui peuvent recharger des champs dépendants.
+        if (box.checked) { hit = true; continue; }
         box.checked = true;
         box.dispatchEvent(new Event("input", { bubbles: true }));
         box.dispatchEvent(new Event("change", { bubbles: true }));
@@ -454,10 +567,13 @@ function applyCheckbox(el, identifier, value) {
     }
     return hit;
   }
-  // Case isolée (ex: "J'accepte les CGU")
+  // Case isolée (ex: "J'accepte les CGU") — on ne fait que cocher, jamais décocher
   const truthy = ["true", "on", "yes", "oui", "1", el.value.toLowerCase()];
-  el.checked = truthy.includes(norm(values[0])) || scoreCandidate(values[0], el.value) >= 55
+  const shouldCheck = truthy.includes(norm(values[0])) || scoreCandidate(values[0], el.value) >= 55
     || scoreCandidate(values[0], getLabelText(el)) >= 55;
+  if (!shouldCheck) return false;
+  if (el.checked) return true; // déjà cochée : rien à rejouer
+  el.checked = true;
   el.dispatchEvent(new Event("change", { bubbles: true }));
   flashField(el);
   return true;
@@ -544,7 +660,8 @@ async function fillFileInputs(cvFile) {
   const inputs = [...document.querySelectorAll('input[type="file"]')];
   let n = 0;
   for (const input of inputs) {
-    if (input.disabled) continue;
+    // Fichier déjà joint (1er passage / ajout manuel) → on conserve
+    if (input.disabled || input.files?.length > 0) continue;
     try {
       const dt = new DataTransfer();
       dt.items.add(file);

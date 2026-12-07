@@ -98,14 +98,60 @@ FORMAT DE SORTIE (OBLIGATOIRE)
 - Exemple : {"matches": [{"field_id": "first_name", "value": "Mohamad", "confidence": "high", "requires_confirmation": false, "reason": "Le label demande explicitement le prénom."}, {"field_id": "country", "value": null, "confidence": "low", "requires_confirmation": true, "reason": "Nationalité ou résidence ? Contexte insuffisant."}]}`;
 
 // --- Écouteur unique du Service Worker ---
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+// Collecteur de rapports de frames (relevé de ciblage avant remplissage) :
+// nonce unique par demande → aucun mélange si deux remplissages se chevauchent.
+const frameReportCollectors = new Map(); // nonce → { tabId, reports, timer }
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // --- Rapport de frame (relevé de ciblage) : sender.frameId identifie la ---
+  // --- frame émettrice (0 = frame principal, sinon l'iframe ATS/iCIMS)     ---
+  if (msg?.action === "HAUTOMATIQUE_FRAME_REPORT") {
+    const collector = frameReportCollectors.get(msg.nonce);
+    if (collector && sender?.tab?.id === collector.tabId) {
+      collector.reports.push({
+        frameId: sender.frameId ?? 0,
+        href: String(msg.href || "").slice(0, 300),
+        isTop: !!msg.isTop,
+        hasProfileForm: !!msg.hasProfileForm,
+        visibleFieldCount: Number(msg.visibleFieldCount) || 0,
+        fileInputCount: Number(msg.fileInputCount) || 0,
+      });
+    }
+    return false; // aucun retour attendu vers le content script
+  }
+
+  // --- Remplissage ciblé frame par frame (iframe de portail ATS comprises) ---
+  if (msg?.action === "HAUTOMATIQUE_FILL_FRAMES") {
+    fillFramesInTab(msg.tabId, msg.payload)
+      .then(sendResponse)
+      .catch((err) => {
+        console.error("[Hautomatique][background] HAUTOMATIQUE_FILL_FRAMES :", err);
+        sendResponse({ ok: false, error: err.message, code: err.code || "UNKNOWN" });
+      });
+    return true; // async → canal maintenu ouvert
+  }
+
   if (msg?.action !== "FETCH_GEMINI") return false;
+
+  // --- Diagnostic d'appel IA — SANS donnée sensible : ni clé API, ni texte ---
+  // --- du profil, ni valeurs de champs (uniquement compteurs et ids)       ---
+  const fieldCount = Array.isArray(msg.fields) ? msg.fields.length : 0;
+  console.info(
+    `[Hautomatique][background] FETCH_GEMINI — frameId=${sender?.frameId ?? "?"} ` +
+    `documentId=${sender?.documentId ?? "?"} champs=${fieldCount} ` +
+    `provider=${msg.provider === "openai" ? "openai" : "gemini"}`
+  );
 
   // Async → on garde le canal ouvert (return true)
   // provider "openai" → API OpenAI, sinon Gemini (défaut, rétro-compatible)
   const fetchFn = msg?.provider === "openai" ? fetchOpenAIMapping : fetchGeminiMapping;
   fetchFn(msg.fields, msg.text, msg.apiKey)
-    .then(({ mapping, details, redactions }) => sendResponse({ ok: true, mapping, details, redactions }))
+    .then(({ mapping, details, redactions }) => {
+      console.info(
+        `[Hautomatique][background] FETCH_GEMINI — ${Object.keys(mapping || {}).length} match(s) / ${fieldCount} champ(s)`
+      );
+      sendResponse({ ok: true, mapping, details, redactions });
+    })
     .catch((err) => {
       console.error("[Hautomatique][background]", err);
       sendResponse({ ok: false, error: err.message, code: err.code || "UNKNOWN" });
@@ -417,6 +463,163 @@ function codedError(code, message) {
 }
 
 // ============================================================================
+// CIBLAGE DES FRAMES — portails ATS / iCIMS (iframe #icims_content_iframe)
+// Problème : le formulaire vit dans une IFRAME, pas dans le frame principal.
+// Stratégie SANS permission supplémentaire (ni webNavigation) :
+//   1) broadcast d'un HAUTOMATIQUE_PROBE (toutes les frames le reçoivent) ;
+//   2) chaque content script répond via chrome.runtime.sendMessage →
+//      sender.frameId donne l'identifiant de SA frame (la réponse classique
+//      de tabs.sendMessage n'arrive que de la PREMIÈRE frame qui répond) ;
+//   3) on n'envoie HAUTOMATIQUE_FILL qu'aux frames utiles — jamais aux
+//      frames vides → aucun appel IA inutile — une frame à la fois.
+// Le ciblage par frameId de tabs.sendMessage ne demande aucune permission ;
+// scripting (déjà déclarée) sert uniquement à l'injection de repli.
+// ============================================================================
+
+// Broadcast le PROBE et collecte les rapports pendant 500 ms.
+function collectFrameReports(tabId) {
+  return new Promise((resolve) => {
+    const nonce = crypto.randomUUID();
+    const collector = { tabId, reports: [], timer: null };
+    collector.timer = setTimeout(() => {
+      frameReportCollectors.delete(nonce);
+      resolve(collector.reports);
+    }, 500);
+    frameReportCollectors.set(nonce, collector);
+    // Fire-and-forget : les rapports arrivent par HAUTOMATIQUE_FRAME_REPORT.
+    chrome.tabs.sendMessage(tabId, { action: "HAUTOMATIQUE_PROBE", nonce }).catch(() => {
+      /* aucune frame joignable → reports vide → repli broadcast */
+    });
+  });
+}
+
+// Frames à remplir : priorité à celles qui portent form#profileForm (iCIMS),
+// sinon toutes celles qui ont des champs visibles (ou un champ fichier si CV).
+function pickFillTargets(reports, needFiles) {
+  const candidates = (reports || []).filter(
+    (r) => r.visibleFieldCount > 0 || (needFiles && r.fileInputCount > 0)
+  );
+  if (candidates.length === 0) return [];
+  const withProfileForm = candidates.filter((r) => r.hasProfileForm);
+  return withProfileForm.length > 0 ? withProfileForm : candidates;
+}
+
+// Agrège les réponses de plusieurs frames en UNE réponse unique (popup).
+function aggregateFillResults(results) {
+  const oks = results.filter((r) => r?.ok);
+  if (oks.length === 0) {
+    return results.find((r) => r && r.ok === false) ||
+      { ok: false, code: "NETWORK", error: "Aucune frame n'a répondu." };
+  }
+  const filledCount = oks.reduce((n, r) => n + (Number(r.filledCount) || 0), 0);
+  // Masques vie privée : cumulés par type à travers les frames
+  const redactions = [];
+  for (const r of oks) {
+    for (const rd of r.redactions || []) {
+      const hit = redactions.find((x) => x.type === rd.type);
+      if (hit) hit.count += Number(rd.count) || 0;
+      else redactions.push({ type: rd.type, count: Number(rd.count) || 0 });
+    }
+  }
+  // Rapport de vérification : union des listes (remplis / à vérifier / ignorés / manuels)
+  const union = (key) => [...new Set(oks.flatMap((r) => r.report?.[key] || []))];
+  return {
+    ok: true,
+    filledCount,
+    redactions,
+    report: {
+      filled: union("filled"),
+      uncertain: union("uncertain"),
+      kept: union("kept"),
+      ignored: union("ignored"),
+      manual: union("manual"),
+    },
+    framesFilled: oks.length,
+  };
+}
+
+function wrapSingleFrameResult(res) {
+  if (!res) return { ok: false, code: "NETWORK", error: "Aucune réponse du contenu de la page." };
+  return res.ok ? { ...res, framesFilled: 1 } : res;
+}
+
+// Repli historique : broadcast du remplissage si aucun rapport de frame.
+async function sendFillBroadcast(tabId, payload) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, payload);
+  } catch {
+    try {
+      await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["content.js"] });
+    } catch (e) {
+      console.warn("[Hautomatique] injection groupée impossible :", e.message);
+    }
+    try {
+      return await chrome.tabs.sendMessage(tabId, payload);
+    } catch {
+      throw codedError("NO_FIELDS", "Aucun champ de formulaire détecté sur cette page.");
+    }
+  }
+}
+
+// Point d'entrée commun du remplissage ciblé (popup + raccourci/menu contextuel).
+async function fillFramesInTab(tabId, payload) {
+  if (!Number.isInteger(tabId)) throw codedError("UNKNOWN", "Onglet actif introuvable.");
+  if (payload?.action !== "HAUTOMATIQUE_FILL") throw codedError("UNKNOWN", "Payload de remplissage invalide.");
+
+  const reports = await collectFrameReports(tabId);
+  const targets = pickFillTargets(reports, !!payload.cvFile?.dataUrl);
+
+  // Repli 1 : aucun content script n'a répondu → broadcast (comportement historique)
+  if (reports.length === 0) {
+    console.warn("[Hautomatique] Aucun rapport de frame → broadcast du remplissage.");
+    return wrapSingleFrameResult(await sendFillBroadcast(tabId, payload));
+  }
+
+  // Repli 2 : des frames vivent mais aucune n'a de champ → frame principal,
+  // qui renverra le code NO_FIELDS explicite à l'utilisateur.
+  if (targets.length === 0) {
+    console.info("[Hautomatique] Aucune frame avec champ visible → tentative frame principal.");
+    try {
+      return wrapSingleFrameResult(await chrome.tabs.sendMessage(tabId, payload, { frameId: 0 }));
+    } catch {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+        return wrapSingleFrameResult(await chrome.tabs.sendMessage(tabId, payload, { frameId: 0 }));
+      } catch {
+        throw codedError("NO_FIELDS", "Aucun champ de formulaire détecté sur cette page.");
+      }
+    }
+  }
+
+  console.info(
+    `[Hautomatique] ${targets.length} frame(s) ciblée(s) : ` +
+    targets.map((t) => `#${t.frameId}${t.hasProfileForm ? "[profileForm]" : ""} ${t.href}`).join(" | ")
+  );
+
+  // Envoi séquentiel : une frame à la fois (pas de course de réponses, pas
+  // d'appel IA concurrent) + injection de repli si le script est absent.
+  const results = [];
+  for (const t of targets) {
+    let res = null;
+    try {
+      res = await chrome.tabs.sendMessage(tabId, payload, { frameId: t.frameId });
+    } catch {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId, frameIds: [t.frameId] }, files: ["content.js"] });
+        res = await chrome.tabs.sendMessage(tabId, payload, { frameId: t.frameId });
+      } catch (e) {
+        console.warn(`[Hautomatique] frame ${t.frameId} injoignable :`, e.message);
+      }
+    }
+    if (res) results.push(res);
+  }
+  if (results.length === 0) {
+    throw codedError("NO_FIELDS", "Les frames du formulaire sont injoignables. Rechargez l'extension puis réessayez.");
+  }
+  return aggregateFillResults(results);
+}
+
+// ============================================================================
 // REMPLISSAGE SANS POPUP — raccourci Ctrl+Maj+K + menu contextuel
 // Lit le profil actif + la clé en storage, injecte le content script si besoin,
 // envoie HAUTOMATIQUE_FILL, et rend compte via le badge de l'icône
@@ -486,18 +689,9 @@ async function fillActiveProfileIntoTab(knownTabId) {
     }
     if (!tabId) throw codedError("UNKNOWN", "Aucun onglet actif.");
 
-    // S'assure que le content script écoute (réinjection silencieuse sinon)
-    try {
-      await chrome.tabs.sendMessage(tabId, { action: "HAUTOMATIQUE_PING" });
-    } catch {
-      await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
-    }
-    const res = await chrome.tabs.sendMessage(tabId, {
-      action: "HAUTOMATIQUE_FILL",
-      text,
-      apiKey,
-      provider,
-    });
+    // Ciblage frame par frame (iframe de portail ATS comprises) — même
+    // moteur que le popup : sonde chaque frame puis ne remplit que les frames utiles.
+    const res = await fillFramesInTab(tabId, { action: "HAUTOMATIQUE_FILL", text, apiKey, provider });
     if (!res?.ok) throw codedError(res?.code || "UNKNOWN", res?.error || "Échec.");
 
     // Succès : badge vert, avec note vie privée si masquages

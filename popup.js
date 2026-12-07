@@ -394,31 +394,44 @@ fillBtn.addEventListener("click", async () => {
     // CV joint au profil actif (pour les <input type="file">)
     const activeProfile = profils.find((p) => p.id === activeProfileId);
     const cvFile = activeProfile?.cvFile || null;
+
+    // Ciblage des frames : portails ATS (iframe #icims_content_iframe,
+    // form#profileForm). Le background sonde chaque frame du tab (PROBE) et
+    // n'envoie le remplissage qu'aux frames qui contiennent le formulaire
+    // utile — plus d'envoi limité au frame principal (frameId 0) ni de
+    // broadcast aveugle vers toutes les frames.
+    const fillMsg = { action: "HAUTOMATIQUE_FILL", text, apiKey, provider, cvFile };
     let response;
     try {
-      response = await chrome.tabs.sendMessage(tab.id, {
-        action: "HAUTOMATIQUE_FILL",
-        text,
-        apiKey,
-        provider,
-        cvFile,
+      response = await chrome.runtime.sendMessage({
+        action: "HAUTOMATIQUE_FILL_FRAMES",
+        tabId: tab.id,
+        payload: fillMsg,
       });
     } catch {
-      // Content script absent (page chargée avant install) → injection puis réessai
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
-      setLoading(true, "Injection du scanner…");
-      response = await chrome.tabs.sendMessage(tab.id, {
-        action: "HAUTOMATIQUE_FILL",
-        text,
-        apiKey,
-        provider,
-        cvFile,
+      // Service Worker endormi / extension rechargée → nouvel essai
+      setLoading(true, "Reconnexion au service worker…");
+      response = await chrome.runtime.sendMessage({
+        action: "HAUTOMATIQUE_FILL_FRAMES",
+        tabId: tab.id,
+        payload: fillMsg,
       });
+    }
+    if (!response) {
+      throw Object.assign(
+        new Error("Aucune réponse du service worker. Rechargez l'extension dans chrome://extensions."),
+        { code: "NETWORK" }
+      );
     }
 
     if (response?.ok) {
+      const n = response.filledCount || 0;
+      const keptCount = (response.report?.kept || []).length;
+      const framesNote = response.framesFilled > 1 ? ` sur ${response.framesFilled} frames` : "";
       setStatus(
-        `Formulaire rempli ✔ (${response.filledCount} champ${response.filledCount > 1 ? "s" : ""}) — vérifiez avant d'envoyer, l'extension ne soumet jamais le formulaire.`,
+        n > 0
+          ? `Formulaire rempli ✔ (${n} champ${n > 1 ? "s" : ""}${framesNote}) — vérifiez avant d'envoyer, l'extension ne soumet jamais le formulaire.`
+          : `Rien à modifier ✔ (${keptCount} champ${keptCount > 1 ? "s" : ""} déjà rempli${keptCount > 1 ? "s" : ""}, conservé${keptCount > 1 ? "s" : ""}) — aucun écrasement.`,
         "success"
       );
       // Alerte vie privée : le background a masqué des données avant l'envoi
@@ -476,14 +489,15 @@ function hideReport() {
 
 function showReport(report) {
   if (!reportBox || !report) return;
-  const { filled = [], uncertain = [], ignored = [], manual = [] } = report;
-  if (!filled.length && !uncertain.length && !ignored.length && !manual.length) return;
+  const { filled = [], uncertain = [], kept = [], ignored = [], manual = [] } = report;
+  if (!filled.length && !uncertain.length && !kept.length && !ignored.length && !manual.length) return;
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const li = (arr) => arr.length ? `<ul>${arr.map((x) => `<li><code>${esc(x)}</code></li>`).join("")}</ul>` : "";
   reportBox.innerHTML =
     `<h3>🔍 Vérification — contrôlez puis soumettez vous-même</h3>` +
     (filled.length ? `✅ Remplis (confiance haute) : ${li(filled)}` : "") +
     (uncertain.length ? `<span class="warn">⚠️ À vérifier (confiance moyenne) : ${li(uncertain)}</span>` : "") +
+    (kept.length ? `<span class="muted">🛡️ Conservés (déjà remplis, non écrasés) : ${li(kept)}</span>` : "") +
     (ignored.length ? `<span class="muted">🚫 Ignorés (incertains, jamais forcés) : ${li(ignored)}</span>` : "") +
     (manual.length ? `<span class="muted">✍️ À compléter manuellement (aucune donnée) : ${li(manual)}</span>` : "");
   reportBox.className = "show";
